@@ -289,11 +289,11 @@ TRG_THRESHOLD_515NM = -0.2   # PicoQuant Prima SYNC OUT：baseline≈0；現有�
 
 # 800 nm（Tsunami SYNC）的 trigger 定義切換；515 nm 不受影響
 #   True  = 新定義：每個 event 自己的半高（最高、最低 20% 取樣點各自平均後取中間），
-#           在前 TRG_800NM_SEARCH_NS 內取第一個交叉，往上或往下都算
+#           只取往下的交叉；同一檔案的所有 event 都取同一個週期的那一次
 #   False = 舊定義：固定閾值 TRG_THRESHOLD_800NM，只找往下，只看第一個 peak（12.8 ns）
 TRG_800NM_USE_NEW   = True
-TRG_800NM_SEARCH_NS = 25.0   # SYNC 週期 25 ns（40 MHz），要看滿一個週期才有完整的高、低準位
-TRG_PLATEAU_FRAC    = 0.2    # 高、低準位各取多少比例的取樣點平均
+TRG_800NM_PERIOD_NS = 25.0   # SYNC 週期（40 MHz，是光脈衝 80 MHz 的一半）
+TRG_PLATEAU_FRAC    = 0.2    # 高、低準位各取一個週期內多少比例的取樣點平均
 
 # 【10b】TDMS 直讀設定（餵 *.tdms 時使用，平時不用動）
 #        若量測程式換了 group / channel 命名，改這裡即可
@@ -493,24 +493,50 @@ def _log_likelihood_2g(data, w, mu1, s1, mu2, s2):
     return float(np.sum(log_pdf))
 
 
-def _trg_half_height_crossing(trg):
-    """每個 event 的 trigger 第一次穿過自身半高的位置，往上或往下都算。
-
-    高、低準位 = 最高、最低 TRG_PLATEAU_FRAC 取樣點的平均，半高 = 兩者中間。
-    回傳 (toa, is_up)：toa 為線性內插後的 1-indexed sample，is_up 標記交叉方向。
-    """
+def _trg_plateaus(trg):
+    """每個 event 的 trigger 高、低準位：最高、最低 TRG_PLATEAU_FRAC 取樣點的平均。"""
     n_plateau = max(int(TRG_PLATEAU_FRAC * trg.shape[1]), 1)
     ordered = np.sort(trg, axis=1)
-    mid = (ordered[:, -n_plateau:].mean(axis=1) + ordered[:, :n_plateau].mean(axis=1)) / 2.0
+    return ordered[:, -n_plateau:].mean(axis=1), ordered[:, :n_plateau].mean(axis=1)
 
-    above = trg >= mid[:, None]
-    j = np.argmax(above[:, :-1] != above[:, 1:], axis=1)
+
+def _trg_half_height_falling(trg, period):
+    """週期性 trigger 往下穿過自身半高的位置；period 以 sample 為單位，trg 至少要有兩個週期。
+
+    各檔案的 event 起點不同，可能先往上、先往下，或剛好落在交叉附近。若每個 event 各自取
+    「第一個」往下交叉，最後一種情況會有些 event 抓到下一個週期，Δt 差一整個週期。所以：
+    1) 用所有 event 的往下交叉算出整個檔案共同的相位，換算成離頭尾都至少半個週期的位置
+    2) 每個 event 只看以該位置為中心的一個週期，取最靠近中心的往下交叉，再線性內插
+
+    回傳 (toa, found)：toa 為 1-indexed sample；found=False 表示這個 event 沒有 trigger。
+    """
+    def falling(wave, level):
+        return (wave[:, :-1] > level[:, None]) & (wave[:, 1:] <= level[:, None])
+
+    high, low = _trg_plateaus(trg)
+    crossings = np.nonzero(falling(trg, (high + low) / 2.0))[1]
+    if crossings.size == 0:
+        return np.zeros(trg.shape[0]), np.zeros(trg.shape[0], dtype=bool)
+    phase = np.angle(np.exp(2j * np.pi * crossings / period).mean()) / (2 * np.pi) * period
+    center = int(round(period / 2 + (phase - period / 2) % period))
+
+    start = max(center - int(period // 2), 0)
+    window = trg[:, start:center + int(period // 2) + 1]
+    high, low = _trg_plateaus(window)
+    mid = (high + low) / 2.0
+    is_falling = falling(window, mid)
+    distance = np.abs(np.arange(is_falling.shape[1]) - (center - start))
+    j = np.argmin(np.where(is_falling, distance, trg.shape[1]), axis=1)
+
     rows = np.arange(trg.shape[0])
-    p_before, p_after = trg[rows, j], trg[rows, j + 1]
+    p_before, p_after = window[rows, j], window[rows, j + 1]
     step = p_after - p_before
     frac = np.zeros_like(step)
     np.divide(mid - p_before, step, out=frac, where=np.abs(step) > 1e-12)
-    return j + frac + 1.0, step > 0
+    # 高低差不到整個檔案中位數的一半，視為沒有 trigger（只剩雜訊的 event 也會穿過自己的半高）
+    height = high - low
+    found = is_falling.any(axis=1) & (height > 0.5 * np.median(height))
+    return start + j + frac + 1.0, found
 
 
 def _fit_quality(counts, expected, n_params):
@@ -659,18 +685,18 @@ def analyze_one_file(args):
               out=frac_trg, where=safe_trg)
     toa_trigger = j_trg.astype(float) + frac_trg + 1.0   # +1 = 1-indexed
 
-    # === 方法 5：每個 event 的半高，取第一個交叉（800 nm 新定義）===
+    # === 方法 5：每個 event 的半高，只取往下（800 nm 新定義）===
     # SYNC 近似正弦波且準位逐 event 飄動，所以閾值跟著每個 event 走；
-    # 搜尋範圍也要長於 PEAK_LENGTH，否則看不到完整週期。
-    trg_is_up = None
+    # 要看整個 event（兩個週期），只看第一個 peak 的 12.8 ns 可能沒有往下交叉。
+    trg_found = np.ones(actual_Nevent, dtype=bool)
     if TRG_HALF_HEIGHT:
-        n_search = int(np.ceil(TRG_800NM_SEARCH_NS / SAMPLE_PERIOD_NS))
-        toa_trigger, trg_is_up = _trg_half_height_crossing(trg_mat[:, :n_search])
+        toa_trigger, trg_found = _trg_half_height_falling(
+            trg_mat, TRG_800NM_PERIOD_NS / SAMPLE_PERIOD_NS)
 
     # === 方法 A：訊號最大斜率法（slope）===
     # signal TOA = 訊號上升邊緣最陡的位置；不用 V_CUT，但對雜訊較敏感
     toa_signal_A = ndeltaSig.astype(float) + 1.0
-    valid_toa_A  = sel_pass.copy()                  # 此法無 crossing 概念，只看 sel_pass
+    valid_toa_A  = sel_pass & trg_found             # 此法無 crossing 概念，只看 sel_pass
     toa_diff_A   = np.zeros(actual_Nevent, dtype=float)
     toa_diff_A[presel_pass & ~valid_toa_A] = INVALID_VAL
     toa_diff_A[valid_toa_A] = toa_signal_A[valid_toa_A] - toa_trigger[valid_toa_A]
@@ -690,7 +716,7 @@ def analyze_one_file(args):
     np.divide(V_CUT - p_below, denom, out=frac, where=safe)
     toa_signal_C = j_idx.astype(float) + frac + 1.0
 
-    valid_toa_C = sel_pass & has_crossing
+    valid_toa_C = sel_pass & has_crossing & trg_found
     toa_diff_C  = np.zeros(actual_Nevent, dtype=float)
     toa_diff_C[presel_pass & ~valid_toa_C] = INVALID_VAL
     toa_diff_C[valid_toa_C] = toa_signal_C[valid_toa_C] - toa_trigger[valid_toa_C]
@@ -704,15 +730,21 @@ def analyze_one_file(args):
     jitter_sys_C = _calc_jitter(toa_diff_C, valid_toa_C)
     jitter_sys_A = _calc_jitter(toa_diff_A, valid_toa_A)
 
-    # 第一個交叉的方向統計（只有 800 nm 新定義才有；往上、往下混在一起時 Δt 會差半個週期）
-    trg_up_down = None
-    if trg_is_up is not None:
-        trg_up_down = (int((valid_toa_C & trg_is_up).sum()), int((valid_toa_C & ~trg_is_up).sum()))
+    # 有訊號但沒有 trigger、因此不計入 jitter 的 event 數（只有 800 nm 新定義會檢查）
+    trg_missing = int((sel_pass & ~trg_found).sum()) if TRG_HALF_HEIGHT else None
+
+    # 訊號只取前 12.8 ns 的第一個交叉；脈衝剛好落在 event 起點時，部分 event 會抓到下一個脈衝，
+    # Δt 差 12.5 ns 的倍數。這裡只計數提醒，不剔除。
+    n_other_pulse = None
+    if TRG_HALF_HEIGHT and valid_toa_C.any():
+        dt_ns = toa_diff_C[valid_toa_C] * SAMPLE_PERIOD_NS
+        n_other_pulse = int((np.abs(dt_ns - np.median(dt_ns)) > TRG_800NM_PERIOD_NS / 4).sum())
 
     return {
         'Vb': Vb, 'Ib': Ib, 'filename': filename,
         'actual_Nevent': actual_Nevent,
-        'trg_up_down':   trg_up_down,
+        'trg_missing':   trg_missing,
+        'n_other_pulse': n_other_pulse,
         'sig_region_avg':  sig_region_avg,
         'fail_sel_avg':    fail_sel_avg,
         'fail_presel_avg': fail_presel_avg,
@@ -866,9 +898,12 @@ if __name__ == '__main__':
     amplitude_effi  = np.array([r['amplitude_effi'] for r in results], dtype=int)
 
     for r in results:
-        if r['trg_up_down'] is not None:
-            print(f"  trigger 第一個交叉 Vb={r['Vb']}mV Ib={r['Ib']}uA: "
-                  f"往上 {r['trg_up_down'][0]}、往下 {r['trg_up_down'][1]} 個 event")
+        if r['trg_missing'] is not None:
+            print(f"  trigger（半高、往下）Vb={r['Vb']}mV Ib={r['Ib']}uA: "
+                  f"沒有 trigger 而未計入 jitter 的 event {r['trg_missing']}/{r['nPass']}")
+            if r['n_other_pulse']:
+                print(f"    [warn] {r['n_other_pulse']} 個 event 的 Δt 離中位數超過 6 ns，"
+                      f"可能抓到別的光脈衝，jitter 會偏大")
 
     VmaxArray      = np.zeros((Nevent, num_files))
     VmaxIndexArray = np.zeros((Nevent, num_files), dtype=int)
