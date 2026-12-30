@@ -51,7 +51,7 @@ NUM_WORKERS = -1
 # =====================================================================
 def extract_info(filename):
     """從檔名抽出 basename 和 mV 值"""
-    match = re.search(r'(.*)_(\d+)_mV\.txt', filename)
+    match = re.search(r'^(.*?)(?:_\d+uA)?_(\d+)_?mV\.txt$', filename)   # 新舊檔名都接受
     if not match:
         raise ValueError(f'檔名格式不符: {filename}')
     return match.group(1), int(match.group(2))
@@ -103,9 +103,9 @@ if __name__ == '__main__':
         all_files = [os.path.basename(cli.input)]
     elif cli.dir:
         folder_path = cli.dir
-        all_files = [f for f in os.listdir(folder_path) if f.endswith('_mV.txt')]
+        all_files = [f for f in os.listdir(folder_path) if f.endswith('mV.txt')]
     else:
-        all_files = [f for f in os.listdir(folder_path) if f.endswith('_mV.txt')]
+        all_files = [f for f in os.listdir(folder_path) if f.endswith('mV.txt')]
 
     if not all_files:
         raise RuntimeError('No text file is found!')

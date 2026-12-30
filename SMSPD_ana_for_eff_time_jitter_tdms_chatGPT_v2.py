@@ -301,7 +301,7 @@ TRG_THRESHOLD_515NM = [-0.4, -0.2]  # PicoQuant Prima SYNC OUT：baseline≈0，
 # 填 list 時以「整個檔案」為單位選閾值：≥ 此比例的 event 有穿過才採用，都不符合則用最後一個。
 # 同一檔案內不混用，避免 Δt 因閾值不同而分成兩群。
 TRG_MIN_CROSS_FRAC  = 0.99
-# 註：jitter 的篩選由 V_CUT crossing 決定（valid_toa = sel_pass & has_crossing），
+# 註：jitter 的篩選由 V_CUT crossing 和 trigger crossing 決定（valid_toa = sel_pass & has_crossing & 有 trigger），
 #     不再額外設 JITTER_THRESHOLD。
 
 # 800 nm（Tsunami SYNC）的 trigger 定義切換；515 nm 不受影響
@@ -569,14 +569,27 @@ def _fit_1g_mle(data):
 def _fit_2g_mle(data):
     """2 Gaussian MLE — 用 scipy.optimize.minimize 最小化 -log likelihood
     params = (w, mu1, s1, mu2, s2)，w ∈ (0,1) 為第一個高斯的權重"""
+    log_sqrt_2pi = 0.5 * np.log(2 * np.pi)
+
     def neg_log_lik(params):
+        """回傳 (-log likelihood, 對 5 個參數的梯度)；給解析梯度就不用數值微分，快約 14 倍"""
         w, mu1, s1, mu2, s2 = params
-        log_pdf = logsumexp(np.vstack([
-            np.log(w) + norm.logpdf(data, mu1, s1),
-            np.log1p(-w) + norm.logpdf(data, mu2, s2),
-        ]), axis=0)
-        value = -float(np.sum(log_pdf))
-        return value if np.isfinite(value) else 1e100
+        z1, z2 = (data - mu1) / s1, (data - mu2) / s2
+        log1 = np.log(w)    - np.log(s1) - 0.5 * z1 ** 2
+        log2 = np.log1p(-w) - np.log(s2) - 0.5 * z2 ** 2
+        log_pdf = np.logaddexp(log1, log2)
+        value = log_sqrt_2pi * data.size - float(np.sum(log_pdf))
+        r1 = np.exp(log1 - log_pdf)     # 每個點屬於第一個高斯的機率
+        r2 = np.exp(log2 - log_pdf)
+        n1, n2 = r1.sum(), r2.sum()
+        grad = -np.array([
+            n1 / w - n2 / (1 - w),
+            (r1 * z1).sum() / s1, ((r1 * z1 ** 2).sum() - n1) / s1,
+            (r2 * z2).sum() / s2, ((r2 * z2 ** 2).sum() - n2) / s2,
+        ])
+        if not (np.isfinite(value) and np.all(np.isfinite(grad))):
+            return 1e100, np.zeros(5)
+        return value, grad
 
     mu_all = float(np.mean(data))
     s_all  = float(np.std(data, ddof=1))
@@ -598,7 +611,7 @@ def _fit_2g_mle(data):
         (data_min - span, data_max + span),
         (sigma_min, sigma_max),
     ]
-    result = minimize(neg_log_lik, x0, method='L-BFGS-B', bounds=bounds,
+    result = minimize(neg_log_lik, x0, jac=True, method='L-BFGS-B', bounds=bounds,
                       options={'maxiter': 5000, 'ftol': 1e-9})
     if result.success:
         return result.x
@@ -974,7 +987,15 @@ def analyze_one_file(args):
         trg_missing = int((presel_pass & sig_found & ~trg_found).sum())
 
     notes = []
-    crossed = trg_crossing.any(axis=1).mean()
+    trg_crossed = trg_crossing.any(axis=1)
+    crossed = trg_crossed.mean()
+    if not custom and not TRG_HALF_HEIGHT:
+        # 沒穿過閾值的 event 沒有 trigger 時間（上面內插出來的是假值），不計入 jitter；效率不受影響
+        n_no_trigger = int((valid_toa_C & ~trg_crossed).sum())
+        valid_toa_A = valid_toa_A & trg_crossed
+        valid_toa_C = valid_toa_C & trg_crossed
+        if n_no_trigger:
+            notes.append(f'{n_no_trigger} 個有訊號的 event 沒有 trigger，未計入 jitter')
     if not custom and not TRG_HALF_HEIGHT and crossed < TRG_MIN_CROSS_FRAC:
         notes.append(f'[warn] {100 * (1 - crossed):.1f}% 的 event 沒有穿過 trigger 閾值 {trg_threshold} V，'
                      'jitter 不可信；請檢查雷射設定（index_setting）和 trigger 準位')
