@@ -249,7 +249,7 @@ def _run_with_progress(pool, fn, args_list, desc='Processing'):
 # 【1】資料夾路徑（包含 *mV.txt 的資料夾）
 folder_path = r'E:\SNSPD\SNSPD_data\SMSPD_NbTiN_2025Jun\Laser\3-11_plasmonic90\20250701\4p8K\Pulse\515\10000kHz\10000nW\90degrees\20250701_015355\Pulse_515_10000nW_90degrees'
 
-# 【2】雷射設定：0 = 自動從路徑偵測，1 = 800 nm 80MHz, 2 = 515 nm 10MHz
+# 【2】雷射設定：0 = 自動從路徑偵測，1 = 800 nm 80MHz, 2 = Prima（515 nm 等）10MHz
 index_setting = 0
 
 # 【3】閾值
@@ -320,26 +320,47 @@ laserConf = {
         'TRG_THRESHOLD': TRG_THRESHOLD_515NM},
 }
 _WAVELENGTH_MAP = {'800': 1, '515': 2}
+# PicoQuant Prima 的其他波長，全部沿用 515 nm 的設定（10 MHz、每 event 250 點、同樣的 trigger 閾值）
+# 來源：https://www.picoquant.com/products/pulsed-lasers/prima/
+_WAVELENGTH_MAP.update({wl: 2 for wl in ('375', '405', '450', '485', '640')})
+_PRIMA_REP_RATE_KHZ = 10000
+# 數字後面接這些單位時是功率、電流等，不是波長（例如 450nW、640uA）
+_NOT_WAVELENGTH = r'(?!\d|_?(?:[nuµm]?W|[nuµm]?A|m?V|[kM]?Hz|deg|K))'
 
 
-def detect_index_setting(path):
-    """從路徑或資料夾名稱偵測波長設定。"""
+def detect_wavelength(path):
+    """從路徑或資料夾名稱偵測波長，回傳 _WAVELENGTH_MAP 的 key（例如 '515'）。"""
     parts = re.split(r'[\\/]+', path)
     for i, part in enumerate(parts):
         if part.lower() == 'pulse' and i + 1 < len(parts):
             candidate = parts[i + 1]
             if candidate in _WAVELENGTH_MAP:
-                return _WAVELENGTH_MAP[candidate]
+                return candidate
     for part in reversed(parts):
         if part in _WAVELENGTH_MAP:
-            return _WAVELENGTH_MAP[part]
-        for wl, idx in _WAVELENGTH_MAP.items():
-            if re.search(rf'(?<!\d){re.escape(wl)}(?!\d)', part):
-                return idx
+            return part
+        for wl in _WAVELENGTH_MAP:
+            if re.search(rf'(?<!\d){re.escape(wl)}{_NOT_WAVELENGTH}', part):
+                return wl
     raise ValueError(
         f'無法從路徑自動判斷波長設定: {path}\n'
-        '請手動設定 index_setting = 1 (800nm) 或 2 (515nm)。'
+        '請手動設定 index_setting = 1 (800nm) 或 2 (Prima，515nm 等)。'
     )
+
+
+def detect_index_setting(path):
+    """從路徑或資料夾名稱偵測雷射設定編號。"""
+    return _WAVELENGTH_MAP[detect_wavelength(path)]
+
+
+def check_prima_rep_rate(path):
+    """Prima 的重複率可調，但目前設定只適用 10 MHz；路徑寫的不同或沒寫時提醒。"""
+    m = re.search(r'(?<!\d)(\d+)kHz', path)
+    if m is None:
+        print('  [提示] 路徑沒有重複率（kHz），以 10 MHz、每 event 250 點切割')
+    elif int(m.group(1)) != _PRIMA_REP_RATE_KHZ:
+        print(f'  [warn] 路徑的重複率是 {m.group(1)} kHz，但目前設定只適用 10000 kHz；'
+              'event 會切錯，效率和 jitter 不可信')
 
 
 def apply_laser_config(path):
@@ -349,10 +370,12 @@ def apply_laser_config(path):
 
     idx = detect_index_setting(path) if index_setting == 0 else index_setting
     if idx not in laserConf:
-        raise ValueError('index_setting 請填 0（自動）、1（800nm）或 2（515nm）。')
+        raise ValueError('index_setting 請填 0（自動）、1（800nm）或 2（Prima，515nm 等）。')
 
     conf = laserConf[idx]
     wavelength  = conf['name']
+    if index_setting == 0 and idx == 2:
+        wavelength = f'{detect_wavelength(path)} nm (Prima)'
     DATA_LENGTH = conf['DATA_LENGTH']
     NUM_PEAKS   = conf['NUM_PEAKS']
     PEAK_LENGTH = int(np.ceil(DATA_LENGTH / NUM_PEAKS))
@@ -766,6 +789,8 @@ if __name__ == '__main__':
             all_files = txt_files
 
     detected_index, ctrl_region, sig_region = apply_laser_config(folder_path)
+    if detected_index == 2:
+        check_prima_rep_rate(folder_path)
 
     # CLI 優先；CLI 未指定時退回設定區的值
     output_root = cli.out_dir if cli.out_dir else (OUTPUT_DIR if OUTPUT_DIR else folder_path)
