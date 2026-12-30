@@ -163,10 +163,34 @@ def build_output_name(filename, folder, fallback=''):
             notes)
 
 
+def _format_repeated(values, end):
+    """ADC 數據只有少數幾種值：每種只格式化一次再查表。種類太多時回傳 None。"""
+    # 用位元比較，-0.0 和 0.0 才不會被當成同一個值
+    bits = np.ascontiguousarray(values, dtype=np.float64).view(np.int64)
+    if np.unique(bits[:100000]).size > 20000:
+        return None                       # 幾乎不重複，不用再排序整個檔案
+    unique, index = np.unique(bits, return_inverse=True)
+    if unique.size > 65536:
+        return None
+    text = np.array([f'{v:.7e}{end}' for v in unique.view(np.float64).tolist()], dtype='S')
+    return text[index]
+
+
 def write_two_columns(path, signal, trigger, chunk=50000):
-    """寫成兩欄 '%.7e' 文字檔，內容和 pandas to_csv 相同；一次格式化一大段，比 to_csv 快約 5 倍。"""
+    """寫成兩欄 '%.7e' 文字檔，內容和 pandas to_csv 相同，但快很多。"""
     if len(signal) != len(trigger):
         raise ValueError(f'signal（{len(signal)} 點）和 trigger（{len(trigger)} 點）長度不同')
+    first  = _format_repeated(signal, ' ')
+    second = _format_repeated(trigger, os.linesep) if first is not None else None
+    if second is not None:
+        with open(path, 'wb') as f:
+            for i in range(0, len(signal), chunk):
+                a, b = first[i:i + chunk], second[i:i + chunk]
+                row = np.empty(len(a), dtype=[('a', a.dtype), ('b', b.dtype)])
+                row['a'], row['b'] = a, b
+                raw = np.frombuffer(row.tobytes(), dtype=np.uint8)
+                f.write(raw[raw != 0].tobytes())     # 去掉固定寬度字串補的空位元組
+        return
     with open(path, 'w', encoding='ascii') as f:
         for i in range(0, len(signal), chunk):
             block = np.column_stack([signal[i:i + chunk], trigger[i:i + chunk]])
