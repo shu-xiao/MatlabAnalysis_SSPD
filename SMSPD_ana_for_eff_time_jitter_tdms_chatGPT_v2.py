@@ -346,7 +346,7 @@ _WAVELENGTH_MAP = {'800': 1, '515': 2}
 # PicoQuant Prima 的其他波長，全部沿用 515 nm 的設定（10 MHz、每 event 250 點、同樣的 trigger 閾值）
 # 來源：https://www.picoquant.com/products/pulsed-lasers/prima/
 _WAVELENGTH_MAP.update({wl: 2 for wl in ('375', '405', '450', '485', '640')})
-_PRIMA_REP_RATE_KHZ = 10000
+_REP_RATE_KHZ = {1: 80000, 2: 10000}   # 1、2 兩組設定各自適用的重複率
 # 數字後面接這些單位時是功率、電流等，不是波長（例如 450nW、640uA）
 _NOT_WAVELENGTH = r'(?!\d|_?(?:[nuµm]?W|[nuµm]?A|m?V|[kM]?Hz|deg|K))'
 
@@ -376,14 +376,52 @@ def detect_index_setting(path):
     return _WAVELENGTH_MAP[detect_wavelength(path)]
 
 
+def find_rep_rates_khz(path):
+    """路徑裡寫的所有重複率，換成 kHz；接受 10000kHz、rep80MHz 等寫法。"""
+    return [float(value) * (1000 if unit.lower() == 'm' else 1)
+            for value, unit in re.findall(r'(?<![\d.])(\d+(?:\.\d+)?)_?([kKM])Hz', path)]
+
+
+def _rep_rate_matches(khz, idx):
+    return abs(khz / _REP_RATE_KHZ[idx] - 1) < 0.05   # Tsunami 實際約 80 MHz，留 5%
+
+
+def check_path_consistency(path):
+    """自動判斷時檢查整條路徑：波長互相矛盾，或波長和重複率對不上，就停下來請使用者指定。"""
+    wavelengths = set()
+    parts = re.split(r'[\\/]+', path)
+    for i, part in enumerate(parts):
+        if part in _WAVELENGTH_MAP or (i > 0 and parts[i - 1].lower() == 'pulse'
+                                       and re.fullmatch(r'\d{3,4}(?:nm)?', part)):
+            wavelengths.add(part.replace('nm', ''))
+        wavelengths.update(re.findall(rf'Pulse_(\d{{3,4}})(?:nm)?{_NOT_WAVELENGTH}', part, re.I))
+        wavelengths.update(re.findall(r'(?<!\d)(\d{3,4})nm(?![A-Za-z])', part))
+
+    idx = detect_index_setting(path)
+    rates = sorted(set(find_rep_rates_khz(path)))
+    problems = []
+    if len(wavelengths) > 1:
+        problems.append(f"路徑有互相矛盾的波長：{'、'.join(sorted(wavelengths))} nm")
+    wrong = [khz for khz in rates if not _rep_rate_matches(khz, idx)]
+    if wrong:
+        problems.append(f"{detect_wavelength(path)} nm 的設定適用 {_REP_RATE_KHZ[idx] / 1000:g} MHz，"
+                        f"但路徑寫的重複率是 {'、'.join(f'{khz / 1000:g}' for khz in wrong)} MHz")
+    if problems:
+        raise ValueError(
+            '無法確定雷射設定，已停止：\n  - ' + '\n  - '.join(problems) + f'\n  路徑：{path}\n'
+            '請手動設定 index_setting = 1（800nm，80 MHz）、2（Prima，10 MHz）或 3（custom，自訂重複率），'
+            '或把資料夾名稱改正。')
+
+
 def check_prima_rep_rate(path):
     """Prima 的重複率可調，但目前設定只適用 10 MHz；路徑寫的不同或沒寫時提醒。"""
-    m = re.search(r'(?<!\d)(\d+)kHz', path)
-    if m is None:
-        print('  [提示] 路徑沒有重複率（kHz），以 10 MHz、每 event 250 點切割')
-    elif int(m.group(1)) != _PRIMA_REP_RATE_KHZ:
-        print(f'  [warn] 路徑的重複率是 {m.group(1)} kHz，但目前設定是 10000 kHz、每 event 250 點；'
-              '請先確認每個 event 剛好只有一個脈衝，否則效率和 jitter 不可信')
+    rates = find_rep_rates_khz(path)
+    if not rates:
+        print('  [提示] 路徑沒有重複率（kHz 或 MHz），以 10 MHz、每 event 250 點切割')
+    for khz in rates:
+        if not _rep_rate_matches(khz, 2):
+            print(f'  [warn] 路徑的重複率是 {khz:g} kHz，但目前設定是 10000 kHz、每 event 250 點；'
+                  '請先確認每個 event 剛好只有一個脈衝，否則效率和 jitter 不可信')
 
 
 def custom_laser_config():
@@ -434,6 +472,8 @@ def apply_laser_config(path):
     global index_setting, wavelength, DATA_LENGTH, NUM_PEAKS, PEAK_LENGTH
     global ctrl_slice, sig_slice, TRG_THRESHOLD, TRG_HALF_HEIGHT, CUSTOM
 
+    if index_setting == 0:
+        check_path_consistency(path)
     idx = detect_index_setting(path) if index_setting == 0 else index_setting
     if idx not in laserConf and idx != CUSTOM_INDEX:
         raise ValueError('index_setting 請填 0（自動）、1（800nm）、2（Prima，515nm 等）或 3（custom）。')
@@ -934,6 +974,10 @@ def analyze_one_file(args):
         trg_missing = int((presel_pass & sig_found & ~trg_found).sum())
 
     notes = []
+    crossed = trg_crossing.any(axis=1).mean()
+    if not custom and not TRG_HALF_HEIGHT and crossed < TRG_MIN_CROSS_FRAC:
+        notes.append(f'[warn] {100 * (1 - crossed):.1f}% 的 event 沒有穿過 trigger 閾值 {trg_threshold} V，'
+                     'jitter 不可信；請檢查雷射設定（index_setting）和 trigger 準位')
     if custom:
         notes = custom['notes']
         trg_threshold = custom['threshold']
