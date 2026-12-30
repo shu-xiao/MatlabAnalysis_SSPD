@@ -28,8 +28,11 @@ A Python port of the main scripts is included. The logic mirrors the MATLAB code
 | Waveform plot | [Matlab script/SMSPD_waveform_plot_ChatGPT.m](./Matlab%20script/SMSPD_waveform_plot_ChatGPT.m) | [SMSPD_waveform_plot_ChatGPT.py](SMSPD_waveform_plot_ChatGPT.py) |
 | Efficiency / jitter (basic) | [Matlab script/SMSPD_ana_for_eff_time_jitter_tdms_chatGPT.m](./Matlab%20script/SMSPD_ana_for_eff_time_jitter_tdms_chatGPT.m) | [SMSPD_ana_for_eff_time_jitter_tdms_chatGPT.py](SMSPD_ana_for_eff_time_jitter_tdms_chatGPT.py) |
 | Efficiency / jitter (interactive HTML) | (same as above) | [SMSPD_ana_for_eff_time_jitter_tdms_chatGPT_v2.py](SMSPD_ana_for_eff_time_jitter_tdms_chatGPT_v2.py) |
+| Same as v2, faster | (same as above) | [SMSPD_ana_for_eff_time_jitter_tdms_chatGPT_v3.py](SMSPD_ana_for_eff_time_jitter_tdms_chatGPT_v3.py) + [smspd_reader.py](smspd_reader.py) |
 
 The `_v2.py` script implements the newer MATLAB logic (pre-selection + V_CUT + amplitude region analysis) and outputs an **interactive HTML** with a dropdown to switch between bias-voltage data — no PNG flood.
+
+The `_v3.py` script does the same analysis as `_v2.py` and writes the same output; only reading, parallel processing and writing are faster. It takes the same options. Keep `smspd_reader.py` in the same folder: it reads the `.txt` and `.tdms` files, and its header shows an example of the `.txt` format. Text files in any other format are read with pandas instead.
 
 The Python pipeline runs significantly faster than the MATLAB version thanks to:
 - Multi-core parallel processing (`multiprocessing.Pool`)
