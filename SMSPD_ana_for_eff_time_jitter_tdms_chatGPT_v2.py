@@ -283,7 +283,11 @@ SAMPLE_PERIOD_NS = 0.4   # 每個 sample 對應的時間 (ns)，用於把 index 
 INVALID_VAL      = -99   # 進入分析但 TOA 無效的標記值
 # 固定 trigger 閾值 (V)，依雷射分開設定；TOA = trigger 從上往下穿過此值的位置
 TRG_THRESHOLD_800NM = -1.25  # Tsunami SYNC：baseline≈-0.8、trough≈-1.7
-TRG_THRESHOLD_515NM = -0.2   # PicoQuant Prima SYNC OUT：baseline≈0；現有數據在 -0.23 V 被量程削平
+TRG_THRESHOLD_515NM = [-0.4, -0.2]  # PicoQuant Prima SYNC OUT：baseline≈0，依序嘗試
+                                    # 脈衝有到 -0.4 V 就用 -0.4；否則（例如在 -0.23 V 被量程削平）用 -0.2
+# 填 list 時以「整個檔案」為單位選閾值：≥ 此比例的 event 有穿過才採用，都不符合則用最後一個。
+# 同一檔案內不混用，避免 Δt 因閾值不同而分成兩群。
+TRG_MIN_CROSS_FRAC  = 0.99
 # 註：jitter 的篩選由 V_CUT crossing 決定（valid_toa = sel_pass & has_crossing），
 #     不再額外設 JITTER_THRESHOLD。
 
@@ -500,6 +504,22 @@ def _fit_quality(counts, expected, n_params):
     return chi2_ndf, r2
 
 
+def _trg_falling_crossing(trg, threshold):
+    """每個取樣區間是否從上往下穿過 threshold，shape (Nevent, Npoint - 1)。"""
+    return (trg[:, :-1] > threshold) & (trg[:, 1:] <= threshold)
+
+
+def select_trg_threshold(trg, setting):
+    """決定這個檔案的 trigger 閾值。setting 為單一數值時直接使用。"""
+    if np.isscalar(setting):
+        return setting
+    for threshold in setting[:-1]:
+        crossed = _trg_falling_crossing(trg, threshold).any(axis=1)
+        if crossed.size and crossed.mean() >= TRG_MIN_CROSS_FRAC:
+            return threshold
+    return setting[-1]
+
+
 ## 主分析邏輯
 def analyze_one_file(args):
     filename, _folder_path = args
@@ -613,20 +633,20 @@ def analyze_one_file(args):
     #
     # === 方法 4：固定閾值 TRG_THRESHOLD crossing + 線性內插（目前使用）===
     # 寫死實驗已知的中點電壓（設定區【10】），不受 event-by-event max/min 波動影響：
-    # 1) 閾值固定 = TRG_THRESHOLD（依雷射，見設定區【10】），所有 event 共用同一 reference
+    # 1) 閾值依雷射設定（見設定區【10】），同一檔案的所有 event 共用同一 reference
     # 2) 找 trigger 從上方「往下」穿過閾值的第一個位置（= 負向脈衝的 leading edge）
     # 3) 在交越前後兩點做線性內插 → sub-sample 精度
     # 跟方法 3 比的好處：不需要每個 event 重算 max/min（更穩、更快），
     # 且不會被「max/min 個別點雜訊」影響閾值估計。
-    trg_crossing = ((trg_peak_mat[:, :-1] > TRG_THRESHOLD)
-                    & (trg_peak_mat[:, 1:] <= TRG_THRESHOLD))   # 上 → 下 穿越
+    trg_threshold = select_trg_threshold(trg_peak_mat, TRG_THRESHOLD)
+    trg_crossing = _trg_falling_crossing(trg_peak_mat, trg_threshold)   # 上 → 下 穿越
     j_trg = np.argmax(trg_crossing, axis=1)
-    p_before_trg = trg_peak_mat[row_idx, j_trg]      # 過閾值前（值 > TRG_THRESHOLD）
-    p_after_trg  = trg_peak_mat[row_idx, j_trg + 1]  # 過閾值後（值 ≤ TRG_THRESHOLD）
+    p_before_trg = trg_peak_mat[row_idx, j_trg]      # 過閾值前（值 > trg_threshold）
+    p_after_trg  = trg_peak_mat[row_idx, j_trg + 1]  # 過閾值後（值 ≤ trg_threshold）
     denom_trg = p_after_trg - p_before_trg
     safe_trg  = np.abs(denom_trg) > 1e-12
     frac_trg  = np.zeros_like(denom_trg)
-    np.divide(TRG_THRESHOLD - p_before_trg, denom_trg,
+    np.divide(trg_threshold - p_before_trg, denom_trg,
               out=frac_trg, where=safe_trg)
     toa_trigger = j_trg.astype(float) + frac_trg + 1.0   # +1 = 1-indexed
 
@@ -690,6 +710,7 @@ def analyze_one_file(args):
         'jitter_sys_A': jitter_sys_A,
         'jitter_sys_C': jitter_sys_C,
         'jitter_sys':   jitter_sys_C,
+        'trg_threshold': trg_threshold,
     }
 
 
@@ -810,6 +831,8 @@ if __name__ == '__main__':
     # imap_unordered 不保證順序，所以依 Vb 排序
     results.sort(key=lambda r: r['Vb'])
     print(f'分析完成，耗時 {time.time() - t_analyze:.2f} s')
+    for thr in sorted({r['trg_threshold'] for r in results}):
+        print(f"  trigger 閾值 {thr} V: {sum(r['trg_threshold'] == thr for r in results)} 個檔案")
 
     # 從 results 組裝整體陣列
     Vb_arr          = np.array([r['Vb'] for r in results])
