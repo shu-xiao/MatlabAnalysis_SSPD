@@ -287,6 +287,14 @@ TRG_THRESHOLD_515NM = -0.2   # PicoQuant Prima SYNC OUT：baseline≈0；現有�
 # 註：jitter 的篩選由 V_CUT crossing 決定（valid_toa = sel_pass & has_crossing），
 #     不再額外設 JITTER_THRESHOLD。
 
+# 800 nm（Tsunami SYNC）的 trigger 定義切換；515 nm 不受影響
+#   True  = 新定義：每個 event 自己的半高（最高、最低 20% 取樣點各自平均後取中間），
+#           在前 TRG_800NM_SEARCH_NS 內取第一個交叉，往上或往下都算
+#   False = 舊定義：固定閾值 TRG_THRESHOLD_800NM，只找往下，只看第一個 peak（12.8 ns）
+TRG_800NM_USE_NEW   = True
+TRG_800NM_SEARCH_NS = 25.0   # SYNC 週期 25 ns（40 MHz），要看滿一個週期才有完整的高、低準位
+TRG_PLATEAU_FRAC    = 0.2    # 高、低準位各取多少比例的取樣點平均
+
 # 【10b】TDMS 直讀設定（餵 *.tdms 時使用，平時不用動）
 #        若量測程式換了 group / channel 命名，改這裡即可
 TDMS_GROUP      = 'ADC Readout Channels'
@@ -310,10 +318,10 @@ THISROOT_SH = '/home/d3a2s1l/root/bin/thisroot.sh'
 laserConf = {
     1: {'name': '800 nm',         'DATA_LENGTH': 125, 'NUM_PEAKS': 4,
         'CONTROL_REGION': [20, 25], 'SIGNAL_REGION': [25, 32],
-        'TRG_THRESHOLD': TRG_THRESHOLD_800NM},
+        'TRG_THRESHOLD': TRG_THRESHOLD_800NM, 'TRG_HALF_HEIGHT': TRG_800NM_USE_NEW},
     2: {'name': '515 nm visible', 'DATA_LENGTH': 250, 'NUM_PEAKS': 1,
         'CONTROL_REGION': [50, 80], 'SIGNAL_REGION': [80, 100],
-        'TRG_THRESHOLD': TRG_THRESHOLD_515NM},
+        'TRG_THRESHOLD': TRG_THRESHOLD_515NM, 'TRG_HALF_HEIGHT': False},
 }
 _WAVELENGTH_MAP = {'800': 1, '515': 2}
 
@@ -341,7 +349,7 @@ def detect_index_setting(path):
 def apply_laser_config(path):
     """依 index_setting 或路徑設定 DATA_LENGTH / region 等全域參數。"""
     global index_setting, wavelength, DATA_LENGTH, NUM_PEAKS, PEAK_LENGTH
-    global ctrl_slice, sig_slice, TRG_THRESHOLD
+    global ctrl_slice, sig_slice, TRG_THRESHOLD, TRG_HALF_HEIGHT
 
     idx = detect_index_setting(path) if index_setting == 0 else index_setting
     if idx not in laserConf:
@@ -353,6 +361,7 @@ def apply_laser_config(path):
     NUM_PEAKS   = conf['NUM_PEAKS']
     PEAK_LENGTH = int(np.ceil(DATA_LENGTH / NUM_PEAKS))
     TRG_THRESHOLD = conf['TRG_THRESHOLD']
+    TRG_HALF_HEIGHT = conf['TRG_HALF_HEIGHT']
     ctrl_region = CONTROL_REGION if CONTROL_REGION is not None else conf['CONTROL_REGION']
     sig_region  = SIGNAL_REGION  if SIGNAL_REGION  is not None else conf['SIGNAL_REGION']
     ctrl_slice = slice(ctrl_region[0] - 1, ctrl_region[1])
@@ -482,6 +491,26 @@ def _log_likelihood_2g(data, w, mu1, s1, mu2, s2):
         np.log1p(-w) + norm.logpdf(data, mu2, s2),
     ]), axis=0)
     return float(np.sum(log_pdf))
+
+
+def _trg_half_height_crossing(trg):
+    """每個 event 的 trigger 第一次穿過自身半高的位置，往上或往下都算。
+
+    高、低準位 = 最高、最低 TRG_PLATEAU_FRAC 取樣點的平均，半高 = 兩者中間。
+    回傳 (toa, is_up)：toa 為線性內插後的 1-indexed sample，is_up 標記交叉方向。
+    """
+    n_plateau = max(int(TRG_PLATEAU_FRAC * trg.shape[1]), 1)
+    ordered = np.sort(trg, axis=1)
+    mid = (ordered[:, -n_plateau:].mean(axis=1) + ordered[:, :n_plateau].mean(axis=1)) / 2.0
+
+    above = trg >= mid[:, None]
+    j = np.argmax(above[:, :-1] != above[:, 1:], axis=1)
+    rows = np.arange(trg.shape[0])
+    p_before, p_after = trg[rows, j], trg[rows, j + 1]
+    step = p_after - p_before
+    frac = np.zeros_like(step)
+    np.divide(mid - p_before, step, out=frac, where=np.abs(step) > 1e-12)
+    return j + frac + 1.0, step > 0
 
 
 def _fit_quality(counts, expected, n_params):
@@ -630,6 +659,14 @@ def analyze_one_file(args):
               out=frac_trg, where=safe_trg)
     toa_trigger = j_trg.astype(float) + frac_trg + 1.0   # +1 = 1-indexed
 
+    # === 方法 5：每個 event 的半高，取第一個交叉（800 nm 新定義）===
+    # SYNC 近似正弦波且準位逐 event 飄動，所以閾值跟著每個 event 走；
+    # 搜尋範圍也要長於 PEAK_LENGTH，否則看不到完整週期。
+    trg_is_up = None
+    if TRG_HALF_HEIGHT:
+        n_search = int(np.ceil(TRG_800NM_SEARCH_NS / SAMPLE_PERIOD_NS))
+        toa_trigger, trg_is_up = _trg_half_height_crossing(trg_mat[:, :n_search])
+
     # === 方法 A：訊號最大斜率法（slope）===
     # signal TOA = 訊號上升邊緣最陡的位置；不用 V_CUT，但對雜訊較敏感
     toa_signal_A = ndeltaSig.astype(float) + 1.0
@@ -667,9 +704,15 @@ def analyze_one_file(args):
     jitter_sys_C = _calc_jitter(toa_diff_C, valid_toa_C)
     jitter_sys_A = _calc_jitter(toa_diff_A, valid_toa_A)
 
+    # 第一個交叉的方向統計（只有 800 nm 新定義才有；往上、往下混在一起時 Δt 會差半個週期）
+    trg_up_down = None
+    if trg_is_up is not None:
+        trg_up_down = (int((valid_toa_C & trg_is_up).sum()), int((valid_toa_C & ~trg_is_up).sum()))
+
     return {
         'Vb': Vb, 'Ib': Ib, 'filename': filename,
         'actual_Nevent': actual_Nevent,
+        'trg_up_down':   trg_up_down,
         'sig_region_avg':  sig_region_avg,
         'fail_sel_avg':    fail_sel_avg,
         'fail_presel_avg': fail_presel_avg,
@@ -801,7 +844,10 @@ if __name__ == '__main__':
 
     t_analyze = time.time()
     if n_workers > 1:
-        with Pool(processes=n_workers) as pool:
+        # Windows/Mac 的 worker 會重新 import 本檔，只會套用設定區 folder_path 的雷射設定；
+        # 用 initializer 讓 worker 套用實際分析的資料夾（例如 -d 指定的）
+        with Pool(processes=n_workers, initializer=apply_laser_config,
+                  initargs=(folder_path,)) as pool:
             results = _run_with_progress(pool, analyze_one_file, args_list,
                                          desc='Analyzing files')
     else:
@@ -818,6 +864,11 @@ if __name__ == '__main__':
     amplitude_mean  = np.array([r['amplitude_mean'] for r in results])
     amplitude_stdev = np.array([r['amplitude_stdev'] for r in results])
     amplitude_effi  = np.array([r['amplitude_effi'] for r in results], dtype=int)
+
+    for r in results:
+        if r['trg_up_down'] is not None:
+            print(f"  trigger 第一個交叉 Vb={r['Vb']}mV Ib={r['Ib']}uA: "
+                  f"往上 {r['trg_up_down'][0]}、往下 {r['trg_up_down'][1]} 個 event")
 
     VmaxArray      = np.zeros((Nevent, num_files))
     VmaxIndexArray = np.zeros((Nevent, num_files), dtype=int)
