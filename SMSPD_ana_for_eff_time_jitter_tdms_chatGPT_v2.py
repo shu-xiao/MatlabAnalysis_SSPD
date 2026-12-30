@@ -281,8 +281,9 @@ SAVE_MODE = 'all'
 # 【10】Jitter / TOA fit 設定
 SAMPLE_PERIOD_NS = 0.4   # 每個 sample 對應的時間 (ns)，用於把 index 轉成 ns
 INVALID_VAL      = -99   # 進入分析但 TOA 無效的標記值
-TRG_THRESHOLD    = -1.25 # 固定 trigger 閾值 (V)；TOA = trigger 從上往下穿過此值的位置
-                          # 適用於 baseline≈-0.8、trough≈-1.7 的負向 trigger pulse
+# 固定 trigger 閾值 (V)，依雷射分開設定；TOA = trigger 從上往下穿過此值的位置
+TRG_THRESHOLD_800NM = -1.25  # Tsunami SYNC：baseline≈-0.8、trough≈-1.7
+TRG_THRESHOLD_515NM = -0.2   # PicoQuant Prima SYNC OUT：baseline≈0；現有數據在 -0.23 V 被量程削平
 # 註：jitter 的篩選由 V_CUT crossing 決定（valid_toa = sel_pass & has_crossing），
 #     不再額外設 JITTER_THRESHOLD。
 
@@ -308,9 +309,11 @@ THISROOT_SH = '/home/d3a2s1l/root/bin/thisroot.sh'
 # 雷射參數表
 laserConf = {
     1: {'name': '800 nm',         'DATA_LENGTH': 125, 'NUM_PEAKS': 4,
-        'CONTROL_REGION': [20, 25], 'SIGNAL_REGION': [25, 32]},
+        'CONTROL_REGION': [20, 25], 'SIGNAL_REGION': [25, 32],
+        'TRG_THRESHOLD': TRG_THRESHOLD_800NM},
     2: {'name': '515 nm visible', 'DATA_LENGTH': 250, 'NUM_PEAKS': 1,
-        'CONTROL_REGION': [50, 80], 'SIGNAL_REGION': [80, 100]},
+        'CONTROL_REGION': [50, 80], 'SIGNAL_REGION': [80, 100],
+        'TRG_THRESHOLD': TRG_THRESHOLD_515NM},
 }
 _WAVELENGTH_MAP = {'800': 1, '515': 2}
 
@@ -338,7 +341,7 @@ def detect_index_setting(path):
 def apply_laser_config(path):
     """依 index_setting 或路徑設定 DATA_LENGTH / region 等全域參數。"""
     global index_setting, wavelength, DATA_LENGTH, NUM_PEAKS, PEAK_LENGTH
-    global ctrl_slice, sig_slice
+    global ctrl_slice, sig_slice, TRG_THRESHOLD
 
     idx = detect_index_setting(path) if index_setting == 0 else index_setting
     if idx not in laserConf:
@@ -349,6 +352,7 @@ def apply_laser_config(path):
     DATA_LENGTH = conf['DATA_LENGTH']
     NUM_PEAKS   = conf['NUM_PEAKS']
     PEAK_LENGTH = int(np.ceil(DATA_LENGTH / NUM_PEAKS))
+    TRG_THRESHOLD = conf['TRG_THRESHOLD']
     ctrl_region = CONTROL_REGION if CONTROL_REGION is not None else conf['CONTROL_REGION']
     sig_region  = SIGNAL_REGION  if SIGNAL_REGION  is not None else conf['SIGNAL_REGION']
     ctrl_slice = slice(ctrl_region[0] - 1, ctrl_region[1])
@@ -609,7 +613,7 @@ def analyze_one_file(args):
     #
     # === 方法 4：固定閾值 TRG_THRESHOLD crossing + 線性內插（目前使用）===
     # 寫死實驗已知的中點電壓（設定區【10】），不受 event-by-event max/min 波動影響：
-    # 1) 閾值固定 = TRG_THRESHOLD (-1.25 V)，所有 event 共用同一 reference
+    # 1) 閾值固定 = TRG_THRESHOLD（依雷射，見設定區【10】），所有 event 共用同一 reference
     # 2) 找 trigger 從上方「往下」穿過閾值的第一個位置（= 負向脈衝的 leading edge）
     # 3) 在交越前後兩點做線性內插 → sub-sample 精度
     # 跟方法 3 比的好處：不需要每個 event 重算 max/min（更穩、更快），
