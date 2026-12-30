@@ -289,7 +289,8 @@ TRG_THRESHOLD_515NM = -0.2   # PicoQuant Prima SYNC OUT：baseline≈0；現有�
 
 # 800 nm（Tsunami SYNC）的 trigger 定義切換；515 nm 不受影響
 #   True  = 新定義：每個 event 自己的半高（最高、最低 20% 取樣點各自平均後取中間），
-#           只取往下的交叉；同一檔案的所有 event 都取同一個週期的那一次
+#           只取往下的交叉；同一檔案的所有 event 都取同一個週期的那一次。
+#           訊號時間也取同一個光脈衝（只影響 jitter，不影響效率）
 #   False = 舊定義：固定閾值 TRG_THRESHOLD_800NM，只找往下，只看第一個 peak（12.8 ns）
 TRG_800NM_USE_NEW   = True
 TRG_800NM_PERIOD_NS = 25.0   # SYNC 週期（40 MHz，是光脈衝 80 MHz 的一半）
@@ -500,43 +501,74 @@ def _trg_plateaus(trg):
     return ordered[:, -n_plateau:].mean(axis=1), ordered[:, :n_plateau].mean(axis=1)
 
 
+def _common_center(is_crossing, period):
+    """所有 event 的交叉在週期內的共同位置，換算成離起點至少半個週期的 sample index。
+
+    各檔案的 event 起點不同，交叉可能剛好落在起點附近。若每個 event 各自取「第一個」交叉，
+    有些會抓到下一個週期，Δt 差一整個週期；改成都取最靠近共同位置的那次就不會混用。
+    沒有任何交叉時回傳 None。
+    """
+    crossings = np.nonzero(is_crossing)[1]
+    if crossings.size == 0:
+        return None
+    phase = np.angle(np.exp(2j * np.pi * crossings / period).mean()) / (2 * np.pi) * period
+    return int(round(period / 2 + (phase - period / 2) % period))
+
+
+def _nearest_crossing(wave, level, is_crossing, center):
+    """每個 event 最靠近 center 的交叉，線性內插。回傳 (0-indexed 位置, 是否有交叉)。"""
+    distance = np.abs(np.arange(is_crossing.shape[1]) - center)
+    j = np.argmin(np.where(is_crossing, distance, wave.shape[1]), axis=1)
+    rows = np.arange(wave.shape[0])
+    p_before, p_after = wave[rows, j], wave[rows, j + 1]
+    step = p_after - p_before
+    frac = np.zeros_like(step)
+    np.divide(level - p_before, step, out=frac, where=np.abs(step) > 1e-12)
+    return j + frac, is_crossing.any(axis=1)
+
+
 def _trg_half_height_falling(trg, period):
     """週期性 trigger 往下穿過自身半高的位置；period 以 sample 為單位，trg 至少要有兩個週期。
 
-    各檔案的 event 起點不同，可能先往上、先往下，或剛好落在交叉附近。若每個 event 各自取
-    「第一個」往下交叉，最後一種情況會有些 event 抓到下一個週期，Δt 差一整個週期。所以：
-    1) 用所有 event 的往下交叉算出整個檔案共同的相位，換算成離頭尾都至少半個週期的位置
-    2) 每個 event 只看以該位置為中心的一個週期，取最靠近中心的往下交叉，再線性內插
-
+    先用整個 event 找出檔案共同的往下位置，再只看以它為中心的一個週期。
     回傳 (toa, found)：toa 為 1-indexed sample；found=False 表示這個 event 沒有 trigger。
     """
     def falling(wave, level):
         return (wave[:, :-1] > level[:, None]) & (wave[:, 1:] <= level[:, None])
 
     high, low = _trg_plateaus(trg)
-    crossings = np.nonzero(falling(trg, (high + low) / 2.0))[1]
-    if crossings.size == 0:
+    center = _common_center(falling(trg, (high + low) / 2.0), period)
+    if center is None:
         return np.zeros(trg.shape[0]), np.zeros(trg.shape[0], dtype=bool)
-    phase = np.angle(np.exp(2j * np.pi * crossings / period).mean()) / (2 * np.pi) * period
-    center = int(round(period / 2 + (phase - period / 2) % period))
 
     start = max(center - int(period // 2), 0)
     window = trg[:, start:center + int(period // 2) + 1]
     high, low = _trg_plateaus(window)
     mid = (high + low) / 2.0
-    is_falling = falling(window, mid)
-    distance = np.abs(np.arange(is_falling.shape[1]) - (center - start))
-    j = np.argmin(np.where(is_falling, distance, trg.shape[1]), axis=1)
-
-    rows = np.arange(trg.shape[0])
-    p_before, p_after = window[rows, j], window[rows, j + 1]
-    step = p_after - p_before
-    frac = np.zeros_like(step)
-    np.divide(mid - p_before, step, out=frac, where=np.abs(step) > 1e-12)
+    toa, crossed = _nearest_crossing(window, mid, falling(window, mid), center - start)
     # 高低差不到整個檔案中位數的一半，視為沒有 trigger（只剩雜訊的 event 也會穿過自己的半高）
     height = high - low
-    found = is_falling.any(axis=1) & (height > 0.5 * np.median(height))
-    return start + j + frac + 1.0, found
+    return start + toa + 1.0, crossed & (height > 0.5 * np.median(height))
+
+
+def _signal_common_pulse(sig, period):
+    """每個 event 都取同一個光脈衝的訊號時間；period 為光脈衝間隔，以 sample 為單位。
+
+    回傳 (toa_slope, toa_cross, found)：最大斜率位置、往上穿過 V_CUT 的內插位置（皆 1-indexed），
+    found=False 表示這個 event 在該脈衝沒有穿過 V_CUT。
+    """
+    def rising(wave):
+        return (wave[:, :-1] < V_CUT) & (wave[:, 1:] >= V_CUT)
+
+    center = _common_center(rising(sig), period)
+    if center is None:
+        zeros = np.zeros(sig.shape[0])
+        return zeros, zeros, np.zeros(sig.shape[0], dtype=bool)
+    start = max(center - int(period // 2), 0)
+    window = sig[:, start:center + int(period // 2) + 1]
+    toa_cross, found = _nearest_crossing(window, V_CUT, rising(window), center - start)
+    toa_slope = np.argmax(np.diff(window, axis=1), axis=1)
+    return start + toa_slope + 1.0, start + toa_cross + 1.0, found
 
 
 def _fit_quality(counts, expected, n_params):
@@ -688,18 +720,14 @@ def analyze_one_file(args):
     # === 方法 5：每個 event 的半高，只取往下（800 nm 新定義）===
     # SYNC 近似正弦波且準位逐 event 飄動，所以閾值跟著每個 event 走；
     # 要看整個 event（兩個週期），只看第一個 peak 的 12.8 ns 可能沒有往下交叉。
-    trg_found = np.ones(actual_Nevent, dtype=bool)
     if TRG_HALF_HEIGHT:
-        toa_trigger, trg_found = _trg_half_height_falling(
-            trg_mat, TRG_800NM_PERIOD_NS / SAMPLE_PERIOD_NS)
+        trg_period = TRG_800NM_PERIOD_NS / SAMPLE_PERIOD_NS
+        toa_trigger, trg_found = _trg_half_height_falling(trg_mat, trg_period)
 
     # === 方法 A：訊號最大斜率法（slope）===
     # signal TOA = 訊號上升邊緣最陡的位置；不用 V_CUT，但對雜訊較敏感
     toa_signal_A = ndeltaSig.astype(float) + 1.0
-    valid_toa_A  = sel_pass & trg_found             # 此法無 crossing 概念，只看 sel_pass
-    toa_diff_A   = np.zeros(actual_Nevent, dtype=float)
-    toa_diff_A[presel_pass & ~valid_toa_A] = INVALID_VAL
-    toa_diff_A[valid_toa_A] = toa_signal_A[valid_toa_A] - toa_trigger[valid_toa_A]
+    valid_toa_A  = sel_pass.copy()                  # 此法無 crossing 概念，只看 sel_pass
 
     # === 方法 C：V_CUT crossing + 線性內插（cross）===
     # sub-sample 精度，較穩定但會帶 amplitude-walk
@@ -716,7 +744,20 @@ def analyze_one_file(args):
     np.divide(V_CUT - p_below, denom, out=frac, where=safe)
     toa_signal_C = j_idx.astype(float) + frac + 1.0
 
-    valid_toa_C = sel_pass & has_crossing & trg_found
+    valid_toa_C = sel_pass & has_crossing
+
+    # 800 nm 新定義：訊號也取同一個光脈衝（可能不是第一個），所以看該脈衝有沒有訊號，
+    # 不用只看第一個 peak 的 sel_pass。trigger 週期是光脈衝間隔的兩倍。
+    trg_missing = None
+    if TRG_HALF_HEIGHT:
+        toa_signal_A, toa_signal_C, sig_found = _signal_common_pulse(sig_mat, trg_period / 2)
+        valid_toa_C = presel_pass & sig_found & trg_found
+        valid_toa_A = valid_toa_C.copy()
+        trg_missing = int((presel_pass & sig_found & ~trg_found).sum())
+
+    toa_diff_A  = np.zeros(actual_Nevent, dtype=float)
+    toa_diff_A[presel_pass & ~valid_toa_A] = INVALID_VAL
+    toa_diff_A[valid_toa_A] = toa_signal_A[valid_toa_A] - toa_trigger[valid_toa_A]
     toa_diff_C  = np.zeros(actual_Nevent, dtype=float)
     toa_diff_C[presel_pass & ~valid_toa_C] = INVALID_VAL
     toa_diff_C[valid_toa_C] = toa_signal_C[valid_toa_C] - toa_trigger[valid_toa_C]
@@ -730,11 +771,7 @@ def analyze_one_file(args):
     jitter_sys_C = _calc_jitter(toa_diff_C, valid_toa_C)
     jitter_sys_A = _calc_jitter(toa_diff_A, valid_toa_A)
 
-    # 有訊號但沒有 trigger、因此不計入 jitter 的 event 數（只有 800 nm 新定義會檢查）
-    trg_missing = int((sel_pass & ~trg_found).sum()) if TRG_HALF_HEIGHT else None
-
-    # 訊號只取前 12.8 ns 的第一個交叉；脈衝剛好落在 event 起點時，部分 event 會抓到下一個脈衝，
-    # Δt 差 12.5 ns 的倍數。這裡只計數提醒，不剔除。
+    # Δt 離中位數超過半個光脈衝間隔的 event：只計數提醒，不剔除（可能是暗計數或抓到別的脈衝）
     n_other_pulse = None
     if TRG_HALF_HEIGHT and valid_toa_C.any():
         dt_ns = toa_diff_C[valid_toa_C] * SAMPLE_PERIOD_NS
@@ -900,10 +937,11 @@ if __name__ == '__main__':
     for r in results:
         if r['trg_missing'] is not None:
             print(f"  trigger（半高、往下）Vb={r['Vb']}mV Ib={r['Ib']}uA: "
-                  f"沒有 trigger 而未計入 jitter 的 event {r['trg_missing']}/{r['nPass']}")
+                  f"計入 jitter {int(r['valid_toa_C'].sum())} 個 event，"
+                  f"有訊號但沒有 trigger 而未計入 {r['trg_missing']} 個")
             if r['n_other_pulse']:
                 print(f"    [warn] {r['n_other_pulse']} 個 event 的 Δt 離中位數超過 6 ns，"
-                      f"可能抓到別的光脈衝，jitter 會偏大")
+                      f"可能是暗計數或別的光脈衝，jitter 會偏大")
 
     VmaxArray      = np.zeros((Nevent, num_files))
     VmaxIndexArray = np.zeros((Nevent, num_files), dtype=int)
