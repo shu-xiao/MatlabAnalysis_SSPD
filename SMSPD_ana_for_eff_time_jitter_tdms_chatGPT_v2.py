@@ -249,7 +249,7 @@ def _run_with_progress(pool, fn, args_list, desc='Processing'):
 # 【1】資料夾路徑（包含 *mV.txt 的資料夾）
 folder_path = r'E:\SNSPD\SNSPD_data\SMSPD_NbTiN_2025Jun\Laser\3-11_plasmonic90\20250701\4p8K\Pulse\515\10000kHz\10000nW\90degrees\20250701_015355\Pulse_515_10000nW_90degrees'
 
-# 【2】雷射設定：0 = 自動從路徑偵測，1 = 800 nm 80MHz, 2 = 515 nm 10MHz
+# 【2】雷射設定：0 = 自動從路徑偵測，1 = 800 nm 80MHz, 2 = Prima（515 nm 等）10MHz
 index_setting = 0
 
 # 【3】閾值
@@ -283,7 +283,11 @@ SAMPLE_PERIOD_NS = 0.4   # 每個 sample 對應的時間 (ns)，用於把 index 
 INVALID_VAL      = -99   # 進入分析但 TOA 無效的標記值
 # 固定 trigger 閾值 (V)，依雷射分開設定；TOA = trigger 從上往下穿過此值的位置
 TRG_THRESHOLD_800NM = -1.25  # Tsunami SYNC：baseline≈-0.8、trough≈-1.7
-TRG_THRESHOLD_515NM = -0.2   # PicoQuant Prima SYNC OUT：baseline≈0；現有數據在 -0.23 V 被量程削平
+TRG_THRESHOLD_515NM = [-0.4, -0.2]  # PicoQuant Prima SYNC OUT：baseline≈0，依序嘗試
+                                    # 脈衝有到 -0.4 V 就用 -0.4；否則（例如在 -0.23 V 被量程削平）用 -0.2
+# 填 list 時以「整個檔案」為單位選閾值：≥ 此比例的 event 有穿過才採用，都不符合則用最後一個。
+# 同一檔案內不混用，避免 Δt 因閾值不同而分成兩群。
+TRG_MIN_CROSS_FRAC  = 0.99
 # 註：jitter 的篩選由 V_CUT crossing 決定（valid_toa = sel_pass & has_crossing），
 #     不再額外設 JITTER_THRESHOLD。
 
@@ -316,26 +320,47 @@ laserConf = {
         'TRG_THRESHOLD': TRG_THRESHOLD_515NM},
 }
 _WAVELENGTH_MAP = {'800': 1, '515': 2}
+# PicoQuant Prima 的其他波長，全部沿用 515 nm 的設定（10 MHz、每 event 250 點、同樣的 trigger 閾值）
+# 來源：https://www.picoquant.com/products/pulsed-lasers/prima/
+_WAVELENGTH_MAP.update({wl: 2 for wl in ('375', '405', '450', '485', '640')})
+_PRIMA_REP_RATE_KHZ = 10000
+# 數字後面接這些單位時是功率、電流等，不是波長（例如 450nW、640uA）
+_NOT_WAVELENGTH = r'(?!\d|_?(?:[nuµm]?W|[nuµm]?A|m?V|[kM]?Hz|deg|K))'
 
 
-def detect_index_setting(path):
-    """從路徑或資料夾名稱偵測波長設定。"""
+def detect_wavelength(path):
+    """從路徑或資料夾名稱偵測波長，回傳 _WAVELENGTH_MAP 的 key（例如 '515'）。"""
     parts = re.split(r'[\\/]+', path)
     for i, part in enumerate(parts):
         if part.lower() == 'pulse' and i + 1 < len(parts):
             candidate = parts[i + 1]
             if candidate in _WAVELENGTH_MAP:
-                return _WAVELENGTH_MAP[candidate]
+                return candidate
     for part in reversed(parts):
         if part in _WAVELENGTH_MAP:
-            return _WAVELENGTH_MAP[part]
-        for wl, idx in _WAVELENGTH_MAP.items():
-            if re.search(rf'(?<!\d){re.escape(wl)}(?!\d)', part):
-                return idx
+            return part
+        for wl in _WAVELENGTH_MAP:
+            if re.search(rf'(?<!\d){re.escape(wl)}{_NOT_WAVELENGTH}', part):
+                return wl
     raise ValueError(
         f'無法從路徑自動判斷波長設定: {path}\n'
-        '請手動設定 index_setting = 1 (800nm) 或 2 (515nm)。'
+        '請手動設定 index_setting = 1 (800nm) 或 2 (Prima，515nm 等)。'
     )
+
+
+def detect_index_setting(path):
+    """從路徑或資料夾名稱偵測雷射設定編號。"""
+    return _WAVELENGTH_MAP[detect_wavelength(path)]
+
+
+def check_prima_rep_rate(path):
+    """Prima 的重複率可調，但目前設定只適用 10 MHz；路徑寫的不同或沒寫時提醒。"""
+    m = re.search(r'(?<!\d)(\d+)kHz', path)
+    if m is None:
+        print('  [提示] 路徑沒有重複率（kHz），以 10 MHz、每 event 250 點切割')
+    elif int(m.group(1)) != _PRIMA_REP_RATE_KHZ:
+        print(f'  [warn] 路徑的重複率是 {m.group(1)} kHz，但目前設定是 10000 kHz、每 event 250 點；'
+              '請先確認每個 event 剛好只有一個脈衝，否則效率和 jitter 不可信')
 
 
 def apply_laser_config(path):
@@ -345,10 +370,12 @@ def apply_laser_config(path):
 
     idx = detect_index_setting(path) if index_setting == 0 else index_setting
     if idx not in laserConf:
-        raise ValueError('index_setting 請填 0（自動）、1（800nm）或 2（515nm）。')
+        raise ValueError('index_setting 請填 0（自動）、1（800nm）或 2（Prima，515nm 等）。')
 
     conf = laserConf[idx]
     wavelength  = conf['name']
+    if index_setting == 0 and idx == 2:
+        wavelength = f'{detect_wavelength(path)} nm (Prima)'
     DATA_LENGTH = conf['DATA_LENGTH']
     NUM_PEAKS   = conf['NUM_PEAKS']
     PEAK_LENGTH = int(np.ceil(DATA_LENGTH / NUM_PEAKS))
@@ -500,6 +527,22 @@ def _fit_quality(counts, expected, n_params):
     return chi2_ndf, r2
 
 
+def _trg_falling_crossing(trg, threshold):
+    """每個取樣區間是否從上往下穿過 threshold，shape (Nevent, Npoint - 1)。"""
+    return (trg[:, :-1] > threshold) & (trg[:, 1:] <= threshold)
+
+
+def select_trg_threshold(trg, setting):
+    """決定這個檔案的 trigger 閾值。setting 為單一數值時直接使用。"""
+    if np.isscalar(setting):
+        return setting
+    for threshold in setting[:-1]:
+        crossed = _trg_falling_crossing(trg, threshold).any(axis=1)
+        if crossed.size and crossed.mean() >= TRG_MIN_CROSS_FRAC:
+            return threshold
+    return setting[-1]
+
+
 ## 主分析邏輯
 def analyze_one_file(args):
     filename, _folder_path = args
@@ -613,20 +656,20 @@ def analyze_one_file(args):
     #
     # === 方法 4：固定閾值 TRG_THRESHOLD crossing + 線性內插（目前使用）===
     # 寫死實驗已知的中點電壓（設定區【10】），不受 event-by-event max/min 波動影響：
-    # 1) 閾值固定 = TRG_THRESHOLD（依雷射，見設定區【10】），所有 event 共用同一 reference
+    # 1) 閾值依雷射設定（見設定區【10】），同一檔案的所有 event 共用同一 reference
     # 2) 找 trigger 從上方「往下」穿過閾值的第一個位置（= 負向脈衝的 leading edge）
     # 3) 在交越前後兩點做線性內插 → sub-sample 精度
     # 跟方法 3 比的好處：不需要每個 event 重算 max/min（更穩、更快），
     # 且不會被「max/min 個別點雜訊」影響閾值估計。
-    trg_crossing = ((trg_peak_mat[:, :-1] > TRG_THRESHOLD)
-                    & (trg_peak_mat[:, 1:] <= TRG_THRESHOLD))   # 上 → 下 穿越
+    trg_threshold = select_trg_threshold(trg_peak_mat, TRG_THRESHOLD)
+    trg_crossing = _trg_falling_crossing(trg_peak_mat, trg_threshold)   # 上 → 下 穿越
     j_trg = np.argmax(trg_crossing, axis=1)
-    p_before_trg = trg_peak_mat[row_idx, j_trg]      # 過閾值前（值 > TRG_THRESHOLD）
-    p_after_trg  = trg_peak_mat[row_idx, j_trg + 1]  # 過閾值後（值 ≤ TRG_THRESHOLD）
+    p_before_trg = trg_peak_mat[row_idx, j_trg]      # 過閾值前（值 > trg_threshold）
+    p_after_trg  = trg_peak_mat[row_idx, j_trg + 1]  # 過閾值後（值 ≤ trg_threshold）
     denom_trg = p_after_trg - p_before_trg
     safe_trg  = np.abs(denom_trg) > 1e-12
     frac_trg  = np.zeros_like(denom_trg)
-    np.divide(TRG_THRESHOLD - p_before_trg, denom_trg,
+    np.divide(trg_threshold - p_before_trg, denom_trg,
               out=frac_trg, where=safe_trg)
     toa_trigger = j_trg.astype(float) + frac_trg + 1.0   # +1 = 1-indexed
 
@@ -690,6 +733,7 @@ def analyze_one_file(args):
         'jitter_sys_A': jitter_sys_A,
         'jitter_sys_C': jitter_sys_C,
         'jitter_sys':   jitter_sys_C,
+        'trg_threshold': trg_threshold,
     }
 
 
@@ -745,6 +789,8 @@ if __name__ == '__main__':
             all_files = txt_files
 
     detected_index, ctrl_region, sig_region = apply_laser_config(folder_path)
+    if detected_index == 2:
+        check_prima_rep_rate(folder_path)
 
     # CLI 優先；CLI 未指定時退回設定區的值
     output_root = cli.out_dir if cli.out_dir else (OUTPUT_DIR if OUTPUT_DIR else folder_path)
@@ -810,6 +856,8 @@ if __name__ == '__main__':
     # imap_unordered 不保證順序，所以依 Vb 排序
     results.sort(key=lambda r: r['Vb'])
     print(f'分析完成，耗時 {time.time() - t_analyze:.2f} s')
+    for thr in sorted({r['trg_threshold'] for r in results}):
+        print(f"  trigger 閾值 {thr} V: {sum(r['trg_threshold'] == thr for r in results)} 個檔案")
 
     # 從 results 組裝整體陣列
     Vb_arr          = np.array([r['Vb'] for r in results])
