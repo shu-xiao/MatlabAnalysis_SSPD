@@ -359,8 +359,8 @@ def check_prima_rep_rate(path):
     if m is None:
         print('  [提示] 路徑沒有重複率（kHz），以 10 MHz、每 event 250 點切割')
     elif int(m.group(1)) != _PRIMA_REP_RATE_KHZ:
-        print(f'  [warn] 路徑的重複率是 {m.group(1)} kHz，但目前設定只適用 10000 kHz；'
-              'event 會切錯，效率和 jitter 不可信')
+        print(f'  [warn] 路徑的重複率是 {m.group(1)} kHz，但目前設定是 10000 kHz、每 event 250 點；'
+              '請先確認每個 event 剛好只有一個脈衝，否則效率和 jitter 不可信')
 
 
 def apply_laser_config(path):
