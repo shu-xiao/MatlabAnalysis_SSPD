@@ -249,8 +249,21 @@ def _run_with_progress(pool, fn, args_list, desc='Processing'):
 # 【1】資料夾路徑（包含 *mV.txt 的資料夾）
 folder_path = r'E:\SNSPD\SNSPD_data\SMSPD_NbTiN_2025Jun\Laser\3-11_plasmonic90\20250701\4p8K\Pulse\515\10000kHz\10000nW\90degrees\20250701_015355\Pulse_515_10000nW_90degrees'
 
-# 【2】雷射設定：0 = 自動從路徑偵測，1 = 800 nm 80MHz, 2 = Prima（515 nm 等）10MHz
+# 【2】雷射設定：0 = 自動從路徑偵測，1 = 800 nm 80MHz, 2 = Prima（515 nm 等）10MHz,
+#               3 = custom（用下面【2b】的設定；不看路徑的波長）
 index_setting = 0
+
+# 【2b】custom 設定（只有 index_setting = 3 時有用）
+#   通常只要填 CUSTOM_REP_RATE_MHZ；低於 10 MHz 時還要填 CUSTOM_EVENT_POINTS。
+CUSTOM_REP_RATE_MHZ  = 80            # 雷射重複率 (MHz)：80、10、0.01（= 10 kHz）…
+CUSTOM_EVENT_POINTS  = None          # 每個 event 存幾點（0.4 ns/點）。None = 由重複率推算（只限 ≥ 10 MHz）
+CUSTOM_TRG_METHOD    = 'fixed'       # 'fixed' = 固定閾值，'half' = 每個 event 自己的半高
+CUSTOM_TRG_THRESHOLD = [-0.4, -0.2]  # 'fixed' 的閾值 (V)：單一數值，或依序嘗試的 list
+CUSTOM_TRG_EDGE      = 'falling'     # 'falling' = 往下，'rising' = 往上
+CUSTOM_TRG_PERIOD_NS = None          # trigger 週期；None = 和光脈衝相同。Tsunami SYNC 填 25
+CUSTOM_SIG_SEARCH_NS = None          # 訊號搜尋範圍，相對 trigger 的 [起點, 終點] (ns)，可為負
+                                     # None = 一個光脈衝週期（最長 100 ns），從 trigger 前 20% 開始
+#   【5】的 CONTROL_REGION / SIGNAL_REGION 在 custom 是從搜尋範圍起點算起；None = trigger 前 / 後
 
 # 【3】閾值
 STDEV_CUT = 0.05
@@ -328,6 +341,7 @@ laserConf = {
         'CONTROL_REGION': [50, 80], 'SIGNAL_REGION': [80, 100],
         'TRG_THRESHOLD': TRG_THRESHOLD_515NM, 'TRG_HALF_HEIGHT': False},
 }
+CUSTOM_INDEX = 3
 _WAVELENGTH_MAP = {'800': 1, '515': 2}
 # PicoQuant Prima 的其他波長，全部沿用 515 nm 的設定（10 MHz、每 event 250 點、同樣的 trigger 閾值）
 # 來源：https://www.picoquant.com/products/pulsed-lasers/prima/
@@ -353,7 +367,7 @@ def detect_wavelength(path):
                 return wl
     raise ValueError(
         f'無法從路徑自動判斷波長設定: {path}\n'
-        '請手動設定 index_setting = 1 (800nm) 或 2 (Prima，515nm 等)。'
+        '請手動設定 index_setting = 1 (800nm)、2 (Prima，515nm 等) 或 3 (custom)。'
     )
 
 
@@ -372,16 +386,60 @@ def check_prima_rep_rate(path):
               '請先確認每個 event 剛好只有一個脈衝，否則效率和 jitter 不可信')
 
 
+def custom_laser_config():
+    """檢查【2b】並轉成和 laserConf 相同格式的設定；缺少或不合理時報錯。"""
+    if not CUSTOM_REP_RATE_MHZ or CUSTOM_REP_RATE_MHZ <= 0:
+        raise ValueError('custom：請填 CUSTOM_REP_RATE_MHZ（例如 80、10、0.01）。')
+    if CUSTOM_TRG_METHOD not in ('fixed', 'half'):
+        raise ValueError("custom：CUSTOM_TRG_METHOD 請填 'fixed' 或 'half'。")
+    if CUSTOM_TRG_EDGE not in ('falling', 'rising'):
+        raise ValueError("custom：CUSTOM_TRG_EDGE 請填 'falling' 或 'rising'。")
+
+    pulse_ns = 1000.0 / CUSTOM_REP_RATE_MHZ
+    trg_ns   = CUSTOM_TRG_PERIOD_NS or pulse_ns
+    span_ns  = min(pulse_ns, 100.0)
+    search_ns = CUSTOM_SIG_SEARCH_NS or [-0.2 * span_ns, 0.8 * span_ns]
+    if not 0 < search_ns[1] - search_ns[0] <= pulse_ns * 1.001:
+        raise ValueError(f'custom：CUSTOM_SIG_SEARCH_NS 的長度要大於 0，且不能超過一個光脈衝週期 '
+                         f'{pulse_ns:g} ns，否則一個 event 會混進多個脈衝。')
+
+    points = CUSTOM_EVENT_POINTS
+    if points is None:
+        if CUSTOM_REP_RATE_MHZ < 10:
+            raise ValueError(
+                f'custom：{CUSTOM_REP_RATE_MHZ:g} MHz 的週期是 {pulse_ns:g} ns，無法推算每個 event 存幾點；'
+                '請把擷取時每次 trigger 存的點數填到 CUSTOM_EVENT_POINTS。')
+        # 最短的整數點長度，且同時是光脈衝和 trigger 週期的整數倍；80 MHz → 125 點，10 MHz → 250 點
+        def is_whole(x):
+            return abs(x - round(x)) < 1e-6
+        for n_pulse in range(4 if pulse_ns < 100 else 1, 1001):
+            length_ns = n_pulse * pulse_ns
+            if is_whole(length_ns / SAMPLE_PERIOD_NS) and is_whole(length_ns / trg_ns):
+                points = int(round(length_ns / SAMPLE_PERIOD_NS))
+                break
+        else:
+            raise ValueError('custom：這個重複率無法切成整數點的 event，請填 CUSTOM_EVENT_POINTS。')
+    if points * SAMPLE_PERIOD_NS < search_ns[1] - search_ns[0]:
+        raise ValueError(f'custom：每個 event 只有 {points} 點（{points * SAMPLE_PERIOD_NS:g} ns），'
+                         f'比訊號搜尋範圍 {search_ns} ns 短。')
+    return {'name': f'custom {CUSTOM_REP_RATE_MHZ:g} MHz', 'DATA_LENGTH': points, 'NUM_PEAKS': 1,
+            'CONTROL_REGION': None, 'SIGNAL_REGION': None,
+            'TRG_THRESHOLD': CUSTOM_TRG_THRESHOLD, 'TRG_HALF_HEIGHT': False,
+            'trg_period': trg_ns / SAMPLE_PERIOD_NS,
+            'search': [x / SAMPLE_PERIOD_NS for x in search_ns]}
+
+
 def apply_laser_config(path):
     """依 index_setting 或路徑設定 DATA_LENGTH / region 等全域參數。"""
     global index_setting, wavelength, DATA_LENGTH, NUM_PEAKS, PEAK_LENGTH
-    global ctrl_slice, sig_slice, TRG_THRESHOLD, TRG_HALF_HEIGHT
+    global ctrl_slice, sig_slice, TRG_THRESHOLD, TRG_HALF_HEIGHT, CUSTOM
 
     idx = detect_index_setting(path) if index_setting == 0 else index_setting
-    if idx not in laserConf:
-        raise ValueError('index_setting 請填 0（自動）、1（800nm）或 2（Prima，515nm 等）。')
+    if idx not in laserConf and idx != CUSTOM_INDEX:
+        raise ValueError('index_setting 請填 0（自動）、1（800nm）、2（Prima，515nm 等）或 3（custom）。')
 
-    conf = laserConf[idx]
+    conf = custom_laser_config() if idx == CUSTOM_INDEX else laserConf[idx]
+    CUSTOM = conf if idx == CUSTOM_INDEX else None
     wavelength  = conf['name']
     if index_setting == 0 and idx == 2:
         wavelength = f'{detect_wavelength(path)} nm (Prima)'
@@ -392,8 +450,9 @@ def apply_laser_config(path):
     TRG_HALF_HEIGHT = conf['TRG_HALF_HEIGHT']
     ctrl_region = CONTROL_REGION if CONTROL_REGION is not None else conf['CONTROL_REGION']
     sig_region  = SIGNAL_REGION  if SIGNAL_REGION  is not None else conf['SIGNAL_REGION']
-    ctrl_slice = slice(ctrl_region[0] - 1, ctrl_region[1])
-    sig_slice  = slice(sig_region[0] - 1,  sig_region[1])
+    # custom 沒指定區域時是 None，等每個檔案找到 trigger 位置後再決定
+    ctrl_slice = slice(ctrl_region[0] - 1, ctrl_region[1]) if ctrl_region else None
+    sig_slice  = slice(sig_region[0] - 1,  sig_region[1])  if sig_region  else None
     return idx, ctrl_region, sig_region
 
 
@@ -630,6 +689,69 @@ def select_trg_threshold(trg, setting):
     return setting[-1]
 
 
+def _custom_align(trg, conf, filename):
+    """custom：找每個 event 的 trigger，並決定整個檔案共用的訊號搜尋範圍（剛好一個光脈衝）。
+
+    回傳 dict：toa（1-indexed）、found、threshold、start / stop（搜尋範圍的 slice）、
+    center（檔案共同的 trigger 位置）、notes（要提醒使用者的訊息）。
+    """
+    notes = []
+    n_point, period = trg.shape[1], conf['trg_period']
+    sign = 1.0 if CUSTOM_TRG_EDGE == 'falling' else -1.0   # 往上的邊緣：整個反相後同樣找往下
+    wave = sign * trg
+
+    threshold = None
+    has_height = np.ones(trg.shape[0], dtype=bool)
+    if CUSTOM_TRG_METHOD == 'half':
+        ordered = np.sort(wave, axis=1)
+        high, low = ordered[:, -3:].mean(axis=1), ordered[:, :3].mean(axis=1)
+        level = (high + low) / 2.0
+        has_height = (high - low) > 0.5 * np.median(high - low)   # 只剩雜訊的 event 不算有 trigger
+    else:
+        setting = conf['TRG_THRESHOLD']
+        flipped = sign * setting if np.isscalar(setting) else [sign * x for x in setting]
+        threshold = sign * select_trg_threshold(wave, flipped)
+        level = np.full(trg.shape[0], sign * threshold)
+    crossing = (wave[:, :-1] > level[:, None]) & (wave[:, 1:] <= level[:, None])
+    crossing &= has_height[:, None]
+
+    index = np.nonzero(crossing)[1]
+    if index.size == 0:
+        raise ValueError(f'custom：{filename} 沒有任何 event 穿過 trigger 閾值（trigger 範圍 '
+                         f'{trg.min():.3f} 到 {trg.max():.3f} V），請檢查 CUSTOM_TRG_*。')
+    resultant = np.exp(2j * np.pi * index / period).mean()
+    first = (np.angle(resultant) / (2 * np.pi) * period) % period
+
+    # 重複率設錯時，每個 event 的 trigger 數或相位會對不上
+    per_event, expected = index.size / trg.shape[0], n_point / period
+    if abs(per_event - max(expected, 1.0)) > 0.5:
+        notes.append(f'[warn] 每個 event 平均有 {per_event:.2f} 個 trigger，依設定應為 {max(expected, 1.0):.2f} 個；'
+                     '請檢查重複率、CUSTOM_EVENT_POINTS 和 CUSTOM_TRG_PERIOD_NS，否則效率和 jitter 不可信')
+    elif abs(resultant) < 0.9:
+        notes.append('[warn] 各 event 的 trigger 位置不一致，重複率可能設錯或和取樣時脈不同步，效率和 jitter 不可信')
+
+    # event 內可能有好幾個 trigger：選搜尋範圍完整落在 event 內的那個；都不完整就選涵蓋最多的
+    begin, end = conf['search']
+    length = int(round(end - begin)) + 1
+    def covered(c):
+        return min(c + begin + length, n_point) - max(c + begin, 0)
+    center = max(np.arange(first, n_point, period), key=covered)
+    start = int(np.floor(center + begin))
+    stop  = min(start + length, n_point)
+    start = max(start, 0)
+    if min(center, n_point - 1 - center) < 5:
+        notes.append('[warn] trigger 太靠近 event 的頭尾，部分 event 可能配到不同脈衝，效率和 jitter 不可信')
+    elif n_point - center < 0.5 * end:
+        notes.append(f'[warn] trigger 之後只存了 {(n_point - center) * SAMPLE_PERIOD_NS:.1f} ns，可能漏掉訊號')
+
+    position, crossed = _nearest_crossing(wave, level, crossing, center)
+    found = crossed & (np.abs(position - center) < min(period / 2, 25))   # 25 點 = 10 ns
+    if found.mean() < TRG_MIN_CROSS_FRAC:
+        notes.append(f'[warn] {100 * (1 - found.mean()):.1f}% 的 event 在預期位置沒有 trigger，這些 event 不計入 jitter')
+    return {'toa': position + 1.0, 'found': found, 'threshold': threshold,
+            'start': start, 'stop': stop, 'center': int(round(center)), 'notes': notes}
+
+
 ## 主分析邏輯
 def analyze_one_file(args):
     filename, _folder_path = args
@@ -645,6 +767,8 @@ def analyze_one_file(args):
     trigger = d[:, 1]
 
     actual_Nevent = min(Nevent, len(signal) // DATA_LENGTH - 1)
+    if CUSTOM and actual_Nevent < 2:
+        raise ValueError(f'custom：{filename} 只有 {len(signal)} 點，不夠切成每個 {DATA_LENGTH} 點的 event。')
 
     # Reshape 成每列一事件
     sig_mat = signal[DATA_LENGTH : DATA_LENGTH + actual_Nevent * DATA_LENGTH] \
@@ -655,6 +779,14 @@ def analyze_one_file(args):
     # 只取第一個 peak
     peak_mat     = sig_mat[:, :PEAK_LENGTH]
     trg_peak_mat = trg_mat[:, :PEAK_LENGTH]
+    ctrl_part, sig_part = ctrl_slice, sig_slice
+    custom = _custom_align(trg_mat, CUSTOM, filename) if CUSTOM else None
+    if custom:
+        # 改成只看 trigger 附近的一個光脈衝；【5】的區域也從這個範圍的起點算起
+        peak_mat = sig_mat[:, custom['start']:custom['stop']]
+        n_before = max(custom['center'] - custom['start'], 0)
+        ctrl_part = ctrl_part or slice(0, max(n_before - 1, 3))
+        sig_part  = sig_part  or slice(n_before, None)
 
     Raw_sig_ave = sig_mat.mean(axis=0)
     sigma = np.std(peak_mat, axis=1, ddof=1)  ## device by N-1
@@ -665,8 +797,8 @@ def analyze_one_file(args):
     presel_pass = sigma <= STDEV_CUT
 
     # Vamplitude（向量化）
-    sig_reg  = peak_mat[:, sig_slice]
-    ctrl_reg = peak_mat[:, ctrl_slice]
+    sig_reg  = peak_mat[:, sig_part]
+    ctrl_reg = peak_mat[:, ctrl_part]
     # 計算每個事件的振幅：信號區間最大值 - 控制區間平均值（背景雜訊）
     Vamplitude = sig_reg.max(axis=1) - ctrl_reg.mean(axis=1)
     # 篩選振幅：只保留通過預篩選的事件，不合格事件設為 0.0（不參與統計計算）
@@ -681,6 +813,9 @@ def analyze_one_file(args):
 
     # Selection
     has_signal = (peak_mat > V_CUT).any(axis=1) ## 有任一event大於閥值 (any)，救回傳True
+    if custom:
+        # 要在範圍內「往上穿過」V_CUT 才算，避免把前一個脈衝的尾巴算成這個脈衝的訊號
+        has_signal = ((peak_mat[:, :-1] < V_CUT) & (peak_mat[:, 1:] >= V_CUT)).any(axis=1)
     sel_pass   = presel_pass & has_signal
     sel_fail   = presel_pass & ~has_signal
 
@@ -798,6 +933,22 @@ def analyze_one_file(args):
         valid_toa_A = valid_toa_C.copy()
         trg_missing = int((presel_pass & sig_found & ~trg_found).sum())
 
+    notes = []
+    if custom:
+        notes = custom['notes']
+        trg_threshold = custom['threshold']
+        toa_trigger   = custom['toa']
+        toa_signal_A += custom['start']
+        toa_signal_C += custom['start']
+        valid_toa_A = valid_toa_A & custom['found']
+        valid_toa_C = valid_toa_C & custom['found']
+        # 訊號若集中在搜尋範圍的頭尾，同一個脈衝的訊號會被切到兩邊
+        position = toa_signal_C[valid_toa_C] - 1.0 - custom['start']
+        near_edge = (position < 2.5) | (position > peak_mat.shape[1] - 3.5)   # 1 ns
+        if position.size >= 50 and near_edge.mean() > 0.3:
+            notes.append(f'[warn] {100 * near_edge.mean():.0f}% 的訊號落在搜尋範圍的頭尾 1 ns 內，'
+                         '請用 CUSTOM_SIG_SEARCH_NS 移動範圍，否則效率和 jitter 不可信')
+
     toa_diff_A  = np.zeros(actual_Nevent, dtype=float)
     toa_diff_A[presel_pass & ~valid_toa_A] = INVALID_VAL
     toa_diff_A[valid_toa_A] = toa_signal_A[valid_toa_A] - toa_trigger[valid_toa_A]
@@ -846,6 +997,7 @@ def analyze_one_file(args):
         'jitter_sys_C': jitter_sys_C,
         'jitter_sys':   jitter_sys_C,
         'trg_threshold': trg_threshold,
+        'notes': notes,
     }
 
 
@@ -935,6 +1087,8 @@ if __name__ == '__main__':
         parts.append(pulse_info)
     if temp_str:
         parts.append(temp_str)
+    if detected_index == CUSTOM_INDEX:
+        parts.append('custom')                      # 避免覆蓋 515 / 800 設定的輸出
     basename = '_'.join(parts)
     basename = shorten_power(basename)              # 250000nW → 250uW
     output_dir = output_root
@@ -971,7 +1125,7 @@ if __name__ == '__main__':
     # imap_unordered 不保證順序，所以依 Vb 排序
     results.sort(key=lambda r: r['Vb'])
     print(f'分析完成，耗時 {time.time() - t_analyze:.2f} s')
-    for thr in sorted({r['trg_threshold'] for r in results}):
+    for thr in sorted({r['trg_threshold'] for r in results if r['trg_threshold'] is not None}):
         print(f"  trigger 閾值 {thr} V: {sum(r['trg_threshold'] == thr for r in results)} 個檔案")
 
     # 從 results 組裝整體陣列
@@ -983,6 +1137,8 @@ if __name__ == '__main__':
     amplitude_effi  = np.array([r['amplitude_effi'] for r in results], dtype=int)
 
     for r in results:
+        for note in r['notes']:
+            print(f"  Vb={r['Vb']}mV Ib={r['Ib']}uA: {note}")
         if r['trg_missing'] is not None:
             print(f"  trigger（半高、往下）Vb={r['Vb']}mV Ib={r['Ib']}uA: "
                   f"計入 jitter {int(r['valid_toa_C'].sum())} 個 event，"
