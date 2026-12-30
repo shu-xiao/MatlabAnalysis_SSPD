@@ -92,6 +92,8 @@ Pulse_515_2000nW_0degrees/SMSPD_NbTiN_1_1-1_Pulse_515nm_rep10MHz_2000nW_0degrees
 
 These names can be read by all Python scripts directly. `rename_old_to_new.py` is only needed for files converted before this change. Files whose labels are missing, or that would overwrite each other, are listed and not converted.
 
+`SMSPD_ana_for_eff_time_jitter_tdms_chatGPT_v2.py` can also read the TDMS files directly: pass the folder that holds the `.tdms` files with `-d` and answer `y`. This skips the text files and is the fastest way to analyse a folder.
+
 ### Batch recursive TDMS conversion
 
 Use `recursive_tdms_convert.py` to process all subfolders that contain `.tdms` files. This is useful when you have many nested folders and want an automated way to run the converter for each folder.

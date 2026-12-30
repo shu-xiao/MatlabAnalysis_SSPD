@@ -44,7 +44,7 @@ def _fast_loadtxt(path):
                        dtype=np.float64, engine='c').values
 
 
-_TDMS_NAME_RE = re.compile(r'_\d+mV_.*\.tdms$', re.IGNORECASE)
+_TDMS_NAME_RE = re.compile(r'_\d+mV(?:_.*)?\.tdms$', re.IGNORECASE)   # 接受 _20mV.tdms 和 _20mV_xxx.tdms
 
 
 def _is_tdms_file(name):
@@ -59,10 +59,10 @@ def _fast_load_tdms(path):
     Group / Channel 名由模組頂層 TDMS_GROUP / TDMS_CH_SIGNAL / TDMS_CH_TRIGGER 控制。
     """
     from nptdms import TdmsFile
-    with TdmsFile.open(path) as f:
-        grp  = f[TDMS_GROUP]
-        sig  = grp[TDMS_CH_SIGNAL][:]
-        trig = grp[TDMS_CH_TRIGGER][:]
+    # read() 一次讀完所有 channel；open() 會每個 channel 各掃一次檔案，檔案分很多段時較慢
+    grp  = TdmsFile.read(path)[TDMS_GROUP]
+    sig  = grp[TDMS_CH_SIGNAL][:]
+    trig = grp[TDMS_CH_TRIGGER][:]
     return np.column_stack([sig, trig])
 
 
@@ -1096,6 +1096,11 @@ if __name__ == '__main__':
         listing = os.listdir(folder)
         txt  = sorted(f for f in listing if f.endswith('mV.txt'))
         tdms = sorted(f for f in listing if _is_tdms_file(f) and _TDMS_NAME_RE.search(f))
+        unmatched = [f for f in listing if _is_tdms_file(f) and f not in tdms]
+        if unmatched:
+            print(f'  [warn] {len(unmatched)} 個 TDMS 檔名沒有整數電壓（例如 _20mV），不會分析：')
+            for f in sorted(unmatched)[:5]:
+                print(f'    - {f}')
         return txt, tdms
 
     if cli.input:
@@ -1132,7 +1137,7 @@ if __name__ == '__main__':
         save_root = ensure_pyroot(THISROOT_SH)
 
     if not all_files:
-        raise RuntimeError('找不到任何 *mV.txt 或 *mV_*.tdms 檔案')
+        raise RuntimeError('找不到任何 *mV.txt 或 *mV*.tdms 檔案')
 
     # 抽出 Vb, Ib 並依 Vb 排序
     file_table = []
