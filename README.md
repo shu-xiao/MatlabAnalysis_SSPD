@@ -57,7 +57,7 @@ python3 -m pip install -r requirements.txt
 
 #### Required packages
 
-`nptdms`, `numpy`, `pandas`, `matplotlib`, `plotly`, `tqdm` — all pinned in
+`nptdms`, `numpy`, `pandas`, `scipy`, `matplotlib`, `plotly`, `tqdm` — all pinned in
 [`requirements.txt`](requirements.txt).
 
 ### Usage
@@ -81,6 +81,16 @@ Each script can be run in three ways:
    ```
    python SMSPD_ana_for_eff_time_jitter_tdms_chatGPT_v2.py -i "C:\path\to\file_mV.txt"
    ```
+
+### Converted file names
+
+`rename_file_TDMS_convert_Chatgpt.py` labels each file automatically. Wavelength, repetition rate, power and angle come from the folder path (`...\Pulse\515\10000kHz\2000nW\0degrees\...`), or from the TDMS file name if the path does not have them. Sample, current and voltage come from the TDMS file name:
+
+```
+Pulse_515_2000nW_0degrees/SMSPD_NbTiN_1_1-1_Pulse_515nm_rep10MHz_2000nW_0degrees_900uA_20mV.txt
+```
+
+These names can be read by all Python scripts directly. `rename_old_to_new.py` is only needed for files converted before this change. Files whose labels are missing, or that would overwrite each other, are listed and not converted.
 
 ### Batch recursive TDMS conversion
 

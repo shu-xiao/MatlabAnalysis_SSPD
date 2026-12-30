@@ -94,8 +94,9 @@ def build_new_filename(prefix: str, ua: int, mv: int) -> str:
     return f"{prefix}_{ua}uA_{mv}mV.txt"
 
 
-def build_ua_map(tdms_folder: Path) -> dict[int, int]:
-    ua_map: dict[int, int] = {}
+def build_ua_map(tdms_folder: Path) -> dict[int, int | None]:
+    """Map mV -> uA from TDMS names. None = same mV measured at several uA (cannot tell which)."""
+    ua_map: dict[int, int | None] = {}
     try:
         entries = os.listdir(tdms_folder)
     except PermissionError:
@@ -106,7 +107,9 @@ def build_ua_map(tdms_folder: Path) -> dict[int, int]:
         mv_m = re.search(r'_(\d+)mV', name, re.IGNORECASE)
         ua_m = re.search(r'_(\d+)uA', name, re.IGNORECASE)
         if mv_m and ua_m:
-            ua_map[int(mv_m.group(1))] = int(ua_m.group(1))
+            mv, ua = int(mv_m.group(1)), int(ua_m.group(1))
+            if ua_map.setdefault(mv, ua) != ua:
+                ua_map[mv] = None
     return ua_map
 
 
@@ -143,11 +146,11 @@ def process_txt_folder(
 
         if ua_override is not None:
             ua = ua_override
-        elif mv in ua_map:
+        elif ua_map.get(mv) is not None:
             ua = ua_map[mv]
         else:
             print(f"  ERROR  {filename}")
-            print(f"         Cannot find uA for mV={mv}  (no TDMS match; set FORCE_UA)")
+            print(f"         Cannot find uA for mV={mv}  (no unique TDMS match; set FORCE_UA)")
             counters['errors'] += 1
             continue
 
